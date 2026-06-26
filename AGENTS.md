@@ -15,8 +15,6 @@ Working preferences for `~/Dev/FilamentDB`.
 
 ## Workflow
 
-- Prefer small, clear commits.
-- Default to committing and pushing each completed change unless the user asks otherwise.
 - Refresh `README.md` and `PRD.md` as part of every commit when the work changes behavior, product direction, workflow, or user-facing expectations.
 - Keep `README.md` and `PRD.md` written from an outsider's point of view:
   - explain what FilamentDB is, what it does, and where it is going
