@@ -70,6 +70,7 @@ That user needs to:
 - Default the desktop table view to a denser layout that shows about ten rows before scrolling.
 - Preserve compatibility with older local SQLite data by importing legacy `filaments.db` into TSV when needed.
 - Validate filament type against known material families (PLA, PETG, TPU, ABS, ASA) before saving; if the type is unrecognized, warn the user and let them modify or bypass the check.
+- Provide non-interactive offscreen GUI smoke tests and a deterministic release smoke check (`scripts/release_smoke.py`) that verify CLI workflows, starter sample data, version metadata alignment, and core desktop UI flows in isolated temporary storage without touching the active library or requiring TD1 hardware.
 
 ## Product Principles
 

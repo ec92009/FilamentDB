@@ -171,10 +171,10 @@ class FilamentDbWindow(QMainWindow):
 
         header.addLayout(title_column, 1)
 
-        version_badge = QLabel(VISIBLE_VERSION)
-        version_badge.setObjectName("versionBadge")
-        version_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(version_badge, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        self.version_badge = QLabel(VISIBLE_VERSION)
+        self.version_badge.setObjectName("versionBadge")
+        self.version_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(self.version_badge, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
 
         return header
 
@@ -697,8 +697,10 @@ class FilamentDbWindow(QMainWindow):
         self._update_backup_status()
         self.refresh_all()
 
-    def _warn_unknown_filament_type(self, filament_type: str) -> bool:
-        """Show a warning when the type doesn't match a known material. Returns True to proceed."""
+    def _build_unknown_filament_type_dialog(
+        self, filament_type: str
+    ) -> tuple[QMessageBox, QPushButton, QPushButton]:
+        """Build the warning dialog shown when a filament type is not a known family."""
         msg = QMessageBox(self)
         msg.setWindowTitle("Unknown filament type")
         msg.setText(
@@ -707,10 +709,15 @@ class FilamentDbWindow(QMainWindow):
         )
         msg.setInformativeText("Save anyway or go back to modify the type?")
         modify_btn = msg.addButton("Modify", QMessageBox.ButtonRole.RejectRole)
-        msg.addButton("Save Anyway", QMessageBox.ButtonRole.AcceptRole)
+        save_anyway_btn = msg.addButton("Save Anyway", QMessageBox.ButtonRole.AcceptRole)
         msg.setDefaultButton(modify_btn)
+        return msg, modify_btn, save_anyway_btn
+
+    def _warn_unknown_filament_type(self, filament_type: str) -> bool:
+        """Show a warning when the type doesn't match a known material. Returns True to proceed."""
+        msg, _modify_btn, save_anyway_btn = self._build_unknown_filament_type_dialog(filament_type)
         msg.exec()
-        return msg.clickedButton() is not modify_btn
+        return msg.clickedButton() is save_anyway_btn
 
     def _clear_form_after_delete(self) -> None:
         self.saved_value.setText("Deleted")

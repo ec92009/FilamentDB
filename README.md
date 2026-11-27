@@ -104,12 +104,6 @@ uv run python filament_db.py restore filaments.20261127T101500123456Z.delete.bak
 
 `restore` validates the chosen backup first, saves a `pre-restore` snapshot of the current file in `data/backups/`, and atomically replaces the active TSV. Both `backups` and `restore` continue to work even if the active `data/filaments.tsv` currently fails validation. You can also recover manually at any time by copying a `.bak.tsv` file from `data/backups/` over `data/filaments.tsv`.
 
-Run the automated test suite:
-
-```bash
-uv run pytest
-```
-
 Launch the desktop GUI:
 
 ```bash
@@ -235,6 +229,37 @@ The desktop GUI wraps the same library and scan workflow:
 - get a warning and the option to modify or bypass if the filament type doesn't match a known material (PLA, PETG, TPU, ABS, ASA)
 
 On macOS, the table follows native natural scrolling behavior instead of a custom inverted scroll model.
+
+## Testing and Release Smoke Checks
+
+FilamentDB includes automated tests and a deterministic release smoke check that run completely offline against isolated temporary files—they never modify your active `data/filaments.tsv` library, touch macOS app bundles or the Dock, or require a connected TD1 device.
+
+Run the full automated test suite (TSV write-safety, offscreen PySide6 GUI smoke tests, and release-smoke tests):
+
+```bash
+uv run pytest -v
+```
+
+Run only the non-interactive offscreen GUI smoke tests (window startup, table loading, edit/save persistence, version badge visibility and alignment, and unknown filament-type warning cancel/save paths):
+
+```bash
+QT_QPA_PLATFORM=offscreen uv run pytest -v tests/test_gui_smoke.py
+```
+
+Run the deterministic release smoke check before tagging or packaging a build:
+
+```bash
+uv run python scripts/release_smoke.py
+```
+
+The release smoke command verifies four areas in sequence and exits non-zero if any check fails:
+
+- **Package and version metadata alignment** across `pyproject.toml`, `uv.lock`, `build_macos_app.py`, and the GUI `VISIBLE_VERSION` badge
+- **Starter sample data validation and seeding** in an isolated temporary TSV
+- **CLI round-trip basics** (`validate`, `add`, `list`, `search`, `show`, `mark-unavailable`, `mark-available`, `export-csv`, `delete`, `backups`, and `restore --latest`) against an isolated temporary copy of the library
+- **Offscreen GUI smoke suite** (`tests/test_gui_smoke.py` with `QT_QPA_PLATFORM=offscreen`)
+
+Pass `--json` (`uv run python scripts/release_smoke.py --json`) for machine-readable output.
 
 ## Sample Data
 
