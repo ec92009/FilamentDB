@@ -11,9 +11,32 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, TextIO
+
+from tsv_safety import (
+    BACKUP_SUFFIX,
+    DEFAULT_BACKUP_DIR_NAME,
+    DEFAULT_MAX_BACKUPS,
+    FIELDNAMES,
+    TsvValidationError,
+    ValidationIssue,
+    atomic_write_file,
+    backup_dir_for,
+    create_backup,
+    ensure_hex_color,
+    list_backups,
+    load_tsv_records,
+    normalize_available,
+    normalize_td,
+    now_timestamp,
+    prune_backups,
+    restore_backup,
+    serialize_record,
+    validate_and_normalize_record,
+    validate_records,
+    write_tsv_records,
+)
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -21,19 +44,6 @@ ENV_PROJECT_DIR = os.environ.get("FILAMENTDB_PROJECT_DIR")
 RUNTIME_PROJECT_DIR = Path(ENV_PROJECT_DIR).expanduser().resolve() if ENV_PROJECT_DIR else PROJECT_DIR
 DEFAULT_DB_PATH = RUNTIME_PROJECT_DIR / "data" / "filaments.tsv"
 LEGACY_DB_PATH = RUNTIME_PROJECT_DIR / "data" / "filaments.db"
-FIELDNAMES = [
-    "id",
-    "brand",
-    "filament_type",
-    "name",
-    "available",
-    "color",
-    "td",
-    "source",
-    "notes",
-    "created_at",
-    "updated_at",
-]
 
 
 KNOWN_FILAMENT_TYPES = ["PLA", "PETG", "TPU", "ABS", "ASA"]
@@ -151,16 +161,31 @@ SAMPLE_FILAMENTS = [
 class FilamentStore:
     path: Path
     records: list[dict[str, object]]
+    backup_dir: Optional[Path] = None
+    max_backups: int = DEFAULT_MAX_BACKUPS
+    last_backup_path: Optional[Path] = None
 
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        with temp_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=FIELDNAMES, delimiter="\t")
-            writer.writeheader()
-            for record in sorted(self.records, key=lambda item: int(item["id"])):
-                writer.writerow(serialize_record(record))
-        temp_path.replace(self.path)
+    def save(
+        self,
+        *,
+        reason: str = "save",
+        create_backup: bool = True,
+        records: Optional[list[dict[str, object]]] = None,
+    ) -> Optional[Path]:
+        """Validate records, create a timestamped backup on overwrite, and save atomically."""
+        candidate = self.records if records is None else records
+        ordered, backup_path = write_tsv_records(
+            self.path,
+            candidate,
+            reason=reason,
+            create_backup_file=create_backup,
+            backup_dir=self.backup_dir,
+            max_backups=self.max_backups,
+        )
+        self.records = ordered
+        if backup_path is not None:
+            self.last_backup_path = backup_path
+        return backup_path
 
     def close(self) -> None:
         return
@@ -215,6 +240,23 @@ def parse_args() -> argparse.Namespace:
     export_parser = subparsers.add_parser("export-csv", help="Export all records to CSV.")
     export_parser.add_argument("path", help="Destination CSV path.")
 
+    subparsers.add_parser("validate", help="Validate the TSV library without modifying it.")
+
+    subparsers.add_parser("backups", help="List available timestamped recovery backups.")
+
+    restore_parser = subparsers.add_parser("restore", help="Restore the TSV library from a recovery backup.")
+    restore_parser.add_argument(
+        "backup",
+        nargs="?",
+        default=None,
+        help="Backup filename inside the backups folder or full path to a backup TSV.",
+    )
+    restore_parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="Restore the most recent recovery backup for this database.",
+    )
+
     scan_parser = subparsers.add_parser("scan", help="Read one TD1 scan from the connected device and save it.")
     scan_parser.add_argument("--brand", required=True, help="Brand.")
     scan_parser.add_argument("--type", required=True, help="Type, for example PLA+ 2.0.")
@@ -237,70 +279,22 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def ensure_hex_color(value: str) -> str:
-    cleaned = value.strip().upper()
-    if not cleaned.startswith("#"):
-        cleaned = f"#{cleaned}"
-    if len(cleaned) != 7 or any(char not in "0123456789ABCDEF#" for char in cleaned):
-        raise ValueError(f"Invalid HEX color: {value}")
-    return cleaned
-
-
-def now_timestamp() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def normalize_td(value: object) -> Optional[float]:
-    if value in (None, "", "None"):
-        return None
-    return float(value)
-
-
-def normalize_available(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    normalized = str(value).strip().lower()
-    if normalized in {"", "1", "true", "yes", "y", "available", "in_stock", "instock"}:
-        return True
-    if normalized in {"0", "false", "no", "n", "unavailable", "out"}:
-        return False
-    return True
-
-
 def normalize_record(raw: dict[str, object]) -> dict[str, object]:
-    return {
-        "id": int(raw["id"]),
-        "brand": str(raw.get("brand", "")).strip(),
-        "filament_type": str(raw.get("filament_type", "")).strip(),
-        "name": str(raw.get("name", "")).strip(),
-        "available": normalize_available(raw.get("available", True)),
-        "color": ensure_hex_color(str(raw.get("color", "#000000"))),
-        "td": normalize_td(raw.get("td")),
-        "source": str(raw.get("source", "manual")).strip() or "manual",
-        "notes": str(raw.get("notes", "")).strip(),
-        "created_at": str(raw.get("created_at", "")).strip() or now_timestamp(),
-        "updated_at": str(raw.get("updated_at", "")).strip() or now_timestamp(),
-    }
-
-
-def serialize_record(record: dict[str, object]) -> dict[str, str]:
-    return {
-        "id": str(int(record["id"])),
-        "brand": str(record["brand"]),
-        "filament_type": str(record["filament_type"]),
-        "name": str(record["name"]),
-        "available": "1" if normalize_available(record.get("available", True)) else "0",
-        "color": str(record["color"]),
-        "td": "" if record["td"] is None else f"{float(record['td']):.2f}",
-        "source": str(record["source"]),
-        "notes": str(record["notes"]),
-        "created_at": str(record["created_at"]),
-        "updated_at": str(record["updated_at"]),
-    }
+    """Validate and normalize a single filament record dictionary."""
+    normalized, issues = validate_and_normalize_record(
+        raw,
+        row_number=2,
+        require_available="available" in raw,
+    )
+    if issues or normalized is None:
+        raise TsvValidationError(issues)
+    return normalized
 
 
 def legacy_db_candidates(tsv_path: Path) -> list[Path]:
-    candidates = [tsv_path.with_suffix(".db"), tsv_path.with_suffix(".sqlite3"), LEGACY_DB_PATH]
+    candidates = [tsv_path.with_suffix(".db"), tsv_path.with_suffix(".sqlite3")]
+    if tsv_path.resolve().parent == DEFAULT_DB_PATH.resolve().parent:
+        candidates.append(LEGACY_DB_PATH)
     ordered: list[Path] = []
     for candidate in candidates:
         if candidate not in ordered:
@@ -329,40 +323,52 @@ def import_legacy_sqlite(legacy_path: Path) -> list[dict[str, object]]:
         )
     finally:
         connection.close()
-    return [normalize_record(dict(row)) for row in rows]
+    return validate_records([dict(row) for row in rows], path=legacy_path, require_available=has_available)
 
 
-def connect(db_path: Path) -> FilamentStore:
+def connect(
+    db_path: Path,
+    *,
+    backup_dir: Optional[Path] = None,
+    max_backups: int = DEFAULT_MAX_BACKUPS,
+) -> FilamentStore:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
+    current_header: Optional[list[str]] = None
     if db_path.exists():
-        with db_path.open("r", newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            if reader.fieldnames is None:
-                records = []
-            else:
-                records = [normalize_record(row) for row in reader]
+        records, current_header = load_tsv_records(db_path)
+
+    migrated_from_legacy = False
     if not records:
         for legacy_path in legacy_db_candidates(db_path):
             if legacy_path.exists():
                 migrated_records = import_legacy_sqlite(legacy_path)
                 if migrated_records:
                     records = migrated_records
+                    migrated_from_legacy = True
                     break
-    store = FilamentStore(path=db_path, records=records)
-    migrate_schema(store)
+
+    store = FilamentStore(
+        path=db_path,
+        records=records,
+        backup_dir=backup_dir,
+        max_backups=max_backups,
+    )
+    if migrated_from_legacy:
+        store.save(reason="legacy-import", create_backup=db_path.exists())
+    else:
+        migrate_schema(store, current_header=current_header)
     return store
 
 
-def migrate_schema(store: FilamentStore) -> None:
+def migrate_schema(store: FilamentStore, *, current_header: Optional[list[str]] = None) -> None:
     if not store.path.exists():
-        store.save()
+        store.save(reason="init", create_backup=False)
         return
-    with store.path.open("r", encoding="utf-8", newline="") as handle:
-        header_line = handle.readline().strip()
-    current_fields = header_line.split("\t") if header_line else []
-    if current_fields != FIELDNAMES:
-        store.save()
+    if current_header is None:
+        _, current_header = load_tsv_records(store.path)
+    if current_header != FIELDNAMES:
+        store.save(reason="migration", create_backup=True)
 
 
 def detect_td1_device() -> Optional[Path]:
@@ -438,45 +444,52 @@ def add_filament(
 ) -> int:
     timestamp = now_timestamp()
     record_id = next_record_id(store)
-    store.records.append(
-        normalize_record(
-            {
-                "id": record_id,
-                "brand": brand,
-                "filament_type": filament_type,
-                "name": name,
-                "available": available,
-                "color": color,
-                "td": td,
-                "source": source,
-                "notes": notes,
-                "created_at": timestamp,
-                "updated_at": timestamp,
-            }
-        )
+    candidate_records = [dict(record) for record in store.records]
+    candidate_records.append(
+        {
+            "id": record_id,
+            "brand": brand,
+            "filament_type": filament_type,
+            "name": name,
+            "available": available,
+            "color": color,
+            "td": td,
+            "source": source,
+            "notes": notes,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        }
     )
-    store.save()
+    store.save(records=candidate_records, reason="add")
     return record_id
 
 
 def seed_samples(store: FilamentStore, replace: bool) -> int:
-    if replace:
-        store.records = []
-    inserted = 0
+    timestamp = now_timestamp()
+    candidate_records = [] if replace else [dict(record) for record in store.records]
+    next_id = 1 if replace else next_record_id(store)
     for item in SAMPLE_FILAMENTS:
-        add_filament(
-            store,
-            brand=item["brand"],
-            filament_type=item["type"],
-            name=item["name"],
-            available=True,
-            color=item["color"],
-            td=item["td"],
-            source=item["source"],
-            notes=item["notes"],
+        candidate_records.append(
+            {
+                "id": next_id,
+                "brand": item["brand"],
+                "filament_type": item["type"],
+                "name": item["name"],
+                "available": True,
+                "color": item["color"],
+                "td": item["td"],
+                "source": item["source"],
+                "notes": item["notes"],
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            }
         )
-        inserted += 1
-    return inserted
+        next_id += 1
+    store.save(
+        records=candidate_records,
+        reason="seed-replace" if replace else "seed-samples",
+    )
+    return len(SAMPLE_FILAMENTS)
 
 
 def format_td(value: Optional[float]) -> str:
@@ -547,8 +560,8 @@ def show_row(row: Optional[dict[str, object]]) -> None:
 
 def export_csv(store: FilamentStore, path: Path) -> int:
     rows = sorted(store.records, key=lambda row: (str(row["brand"]), str(row["filament_type"]), str(row["name"]), int(row["id"])))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
+
+    def _write_csv(handle: TextIO) -> None:
         writer = csv.writer(handle)
         writer.writerow(["id", "brand", "type", "name", "available", "color", "td", "source", "notes", "created_at", "updated_at"])
         for row in rows:
@@ -567,34 +580,38 @@ def export_csv(store: FilamentStore, path: Path) -> int:
                     row["updated_at"],
                 ]
             )
+
+    atomic_write_file(path, _write_csv)
     return len(rows)
 
 
 def delete_row(store: FilamentStore, record_id: int) -> bool:
-    before = len(store.records)
-    store.records = [record for record in store.records if int(record["id"]) != record_id]
-    if len(store.records) == before:
+    candidate_records = [dict(record) for record in store.records if int(record["id"]) != record_id]
+    if len(candidate_records) == len(store.records):
         return False
-    store.save()
+    store.save(records=candidate_records, reason="delete")
     return True
 
 
 def delete_filaments(store: FilamentStore, record_ids: Iterable[int]) -> int:
     id_set = {int(record_id) for record_id in record_ids}
-    before = len(store.records)
-    store.records = [record for record in store.records if int(record["id"]) not in id_set]
-    removed = before - len(store.records)
+    candidate_records = [dict(record) for record in store.records if int(record["id"]) not in id_set]
+    removed = len(store.records) - len(candidate_records)
     if removed:
-        store.save()
+        store.save(
+            records=candidate_records,
+            reason="bulk-delete" if removed > 1 else "delete",
+        )
     return removed
 
 
 def update_filament_color(store: FilamentStore, record_id: int, color: str) -> bool:
-    for record in store.records:
+    candidate_records = [dict(record) for record in store.records]
+    for record in candidate_records:
         if int(record["id"]) == record_id:
-            record["color"] = ensure_hex_color(color)
+            record["color"] = color
             record["updated_at"] = now_timestamp()
-            store.save()
+            store.save(records=candidate_records, reason="edit-color")
             return True
     return False
 
@@ -609,29 +626,34 @@ def update_filament(
     notes: str,
     available: bool,
 ) -> bool:
-    for record in store.records:
+    candidate_records = [dict(record) for record in store.records]
+    for record in candidate_records:
         if int(record["id"]) == record_id:
-            record["brand"] = brand.strip()
-            record["filament_type"] = filament_type.strip()
-            record["name"] = name.strip()
-            record["notes"] = notes.strip()
+            record["brand"] = brand
+            record["filament_type"] = filament_type
+            record["name"] = name
+            record["notes"] = notes
             record["available"] = bool(available)
             record["updated_at"] = now_timestamp()
-            store.save()
+            store.save(records=candidate_records, reason="edit")
             return True
     return False
 
 
 def set_filament_availability(store: FilamentStore, record_ids: Iterable[int], *, available: bool) -> int:
     id_set = {int(record_id) for record_id in record_ids}
+    candidate_records = [dict(record) for record in store.records]
     updated = 0
-    for record in store.records:
+    for record in candidate_records:
         if int(record["id"]) in id_set and normalize_available(record.get("available", True)) != available:
             record["available"] = available
             record["updated_at"] = now_timestamp()
             updated += 1
     if updated:
-        store.save()
+        store.save(
+            records=candidate_records,
+            reason="bulk-availability" if updated > 1 else "availability",
+        )
     return updated
 
 
@@ -642,104 +664,155 @@ def fetch_filament(store: FilamentStore, record_id: int) -> Optional[dict[str, o
     return None
 
 
+def _resolve_backup_argument(db_path: Path, backup_arg: Optional[str], use_latest: bool) -> Path:
+    if use_latest:
+        backups = list_backups(db_path)
+        if not backups:
+            raise FileNotFoundError(f"No recovery backups found in {backup_dir_for(db_path)}")
+        return backups[0]
+    if not backup_arg:
+        raise ValueError("Provide a backup filename/path or pass --latest.")
+    candidate = Path(backup_arg).expanduser()
+    if candidate.exists():
+        return candidate.resolve()
+    in_backup_dir = backup_dir_for(db_path) / backup_arg
+    if in_backup_dir.exists():
+        return in_backup_dir.resolve()
+    raise FileNotFoundError(
+        f"Backup '{backup_arg}' not found as a path or inside {backup_dir_for(db_path)}"
+    )
+
+
 def main() -> int:
     args = parse_args()
     db_path = Path(args.db).expanduser().resolve()
-    store = connect(db_path)
 
-    if args.command == "init":
-        print(f"Initialized filament database at {db_path}")
-        return 0
-
-    if args.command == "seed-samples":
-        inserted = seed_samples(store, replace=args.replace)
-        print(f"Seeded {inserted} sample filaments into {db_path}")
-        return 0
-
-    if args.command == "add":
-        record_id = add_filament(
-            store,
-            brand=args.brand,
-            filament_type=args.type,
-            name=args.name,
-            available=not args.unavailable,
-            color=args.color,
-            td=args.td,
-            source=args.source,
-            notes=args.notes,
-        )
-        print(f"Added filament #{record_id} to {db_path}")
-        return 0
-
-    if args.command == "list":
-        rows = list_filaments(store, limit=args.limit)
-        rows.sort(key=lambda row: (str(row["brand"]), str(row["filament_type"]), str(row["name"]), int(row["id"])))
-        print_rows(rows)
-        return 0
-
-    if args.command == "show":
-        show_row(fetch_filament(store, args.id))
-        return 0
-
-    if args.command == "delete":
-        deleted = delete_row(store, args.id)
-        if deleted:
-            print(f"Deleted filament #{args.id}")
+    try:
+        if args.command == "validate":
+            if not db_path.exists():
+                print(f"TSV library not found at {db_path}", file=sys.stderr)
+                return 1
+            records, _ = load_tsv_records(db_path)
+            print(f"Valid TSV: {len(records)} filament record(s) in {db_path}")
             return 0
-        print("Record not found.")
-        return 1
 
-    if args.command == "mark-unavailable":
-        updated = set_filament_availability(store, args.ids, available=False)
-        if updated:
-            print(f"Marked {updated} filament(s) unavailable.")
+        if args.command == "backups":
+            backups = list_backups(db_path)
+            bdir = backup_dir_for(db_path)
+            if not backups:
+                print(f"No recovery backups found in {bdir}")
+                return 0
+            print(f"Recovery backups in {bdir} (newest first):")
+            for entry in backups:
+                print(f"  {entry.name} ({entry.stat().st_size} bytes)")
             return 0
-        print("No records were updated.")
-        return 1
 
-    if args.command == "mark-available":
-        updated = set_filament_availability(store, args.ids, available=True)
-        if updated:
-            print(f"Marked {updated} filament(s) available.")
+        if args.command == "restore":
+            backup_path = _resolve_backup_argument(db_path, args.backup, args.latest)
+            restored_records, pre_restore_backup = restore_backup(backup_path, db_path)
+            print(f"Restored {len(restored_records)} filament record(s) from {backup_path} to {db_path}")
+            if pre_restore_backup is not None:
+                print(f"Previous file saved to {pre_restore_backup}")
             return 0
-        print("No records were updated.")
-        return 1
 
-    if args.command == "search":
-        rows = list_filaments(store, limit=args.limit, query=args.query)
-        rows.sort(key=lambda row: (str(row["brand"]), str(row["filament_type"]), str(row["name"]), int(row["id"])))
-        print_rows(rows)
-        return 0
+        store = connect(db_path)
 
-    if args.command == "export-csv":
-        path = Path(args.path).expanduser().resolve()
-        row_count = export_csv(store, path)
-        print(f"Exported {row_count} filaments to {path}")
-        return 0
+        if args.command == "init":
+            print(f"Initialized filament database at {db_path}")
+            return 0
 
-    if args.command == "scan":
-        device_path = Path(args.device).expanduser().resolve() if args.device else detect_td1_device()
-        if device_path is None:
-            print("No TD1 serial device found under /dev/cu.usbmodem*", file=sys.stderr)
+        if args.command == "seed-samples":
+            inserted = seed_samples(store, replace=args.replace)
+            print(f"Seeded {inserted} sample filaments into {db_path}")
+            return 0
+
+        if args.command == "add":
+            record_id = add_filament(
+                store,
+                brand=args.brand,
+                filament_type=args.type,
+                name=args.name,
+                available=not args.unavailable,
+                color=args.color,
+                td=args.td,
+                source=args.source,
+                notes=args.notes,
+            )
+            print(f"Added filament #{record_id} to {db_path}")
+            return 0
+
+        if args.command == "list":
+            rows = list_filaments(store, limit=args.limit)
+            rows.sort(key=lambda row: (str(row["brand"]), str(row["filament_type"]), str(row["name"]), int(row["id"])))
+            print_rows(rows)
+            return 0
+
+        if args.command == "show":
+            show_row(fetch_filament(store, args.id))
+            return 0
+
+        if args.command == "delete":
+            deleted = delete_row(store, args.id)
+            if deleted:
+                print(f"Deleted filament #{args.id}")
+                return 0
+            print("Record not found.")
             return 1
-        print(f"Listening for TD1 scan on {device_path}...")
-        td, color = read_td1_scan(device_path, args.timeout)
-        record_id = add_filament(
-            store,
-            brand=args.brand,
-            filament_type=args.type,
-            name=args.name,
-            available=not args.unavailable,
-            color=color,
-            td=td,
-            source=args.source,
-            notes=args.notes,
-        )
-        print(f"Captured TD {td:.2f} and HEX {color}; added filament #{record_id} to {db_path}")
-        return 0
 
-    print(f"Unknown command: {args.command}", file=sys.stderr)
-    return 1
+        if args.command == "mark-unavailable":
+            updated = set_filament_availability(store, args.ids, available=False)
+            if updated:
+                print(f"Marked {updated} filament(s) unavailable.")
+                return 0
+            print("No records were updated.")
+            return 1
+
+        if args.command == "mark-available":
+            updated = set_filament_availability(store, args.ids, available=True)
+            if updated:
+                print(f"Marked {updated} filament(s) available.")
+                return 0
+            print("No records were updated.")
+            return 1
+
+        if args.command == "search":
+            rows = list_filaments(store, limit=args.limit, query=args.query)
+            rows.sort(key=lambda row: (str(row["brand"]), str(row["filament_type"]), str(row["name"]), int(row["id"])))
+            print_rows(rows)
+            return 0
+
+        if args.command == "export-csv":
+            path = Path(args.path).expanduser().resolve()
+            row_count = export_csv(store, path)
+            print(f"Exported {row_count} filaments to {path}")
+            return 0
+
+        if args.command == "scan":
+            device_path = Path(args.device).expanduser().resolve() if args.device else detect_td1_device()
+            if device_path is None:
+                print("No TD1 serial device found under /dev/cu.usbmodem*", file=sys.stderr)
+                return 1
+            print(f"Listening for TD1 scan on {device_path}...")
+            td, color = read_td1_scan(device_path, args.timeout)
+            record_id = add_filament(
+                store,
+                brand=args.brand,
+                filament_type=args.type,
+                name=args.name,
+                available=not args.unavailable,
+                color=color,
+                td=td,
+                source=args.source,
+                notes=args.notes,
+            )
+            print(f"Captured TD {td:.2f} and HEX {color}; added filament #{record_id} to {db_path}")
+            return 0
+
+        print(f"Unknown command: {args.command}", file=sys.stderr)
+        return 1
+    except (TsvValidationError, ValueError, FileNotFoundError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

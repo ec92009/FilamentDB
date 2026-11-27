@@ -32,7 +32,9 @@ from filament_db import (
     DEFAULT_DB_PATH,
     KNOWN_FILAMENT_TYPES,
     RUNTIME_PROJECT_DIR,
+    TsvValidationError,
     add_filament,
+    backup_dir_for,
     connect,
     delete_filaments,
     detect_td1_device,
@@ -41,7 +43,6 @@ from filament_db import (
     fetch_distinct_values,
     is_known_filament_type,
     list_filaments,
-    migrate_schema,
     read_td1_scan,
     set_filament_availability,
     update_filament,
@@ -113,14 +114,13 @@ class FilamentDbWindow(QMainWindow):
     COLOR_SWATCH_COLUMN = 5
     HEX_COLUMN = 6
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("filamentDB")
         self.resize(980, 640)
 
-        self.db_path = DEFAULT_DB_PATH
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         self.connection = connect(self.db_path)
-        migrate_schema(self.connection)
         self.scan_worker: ScanWorker | None = None
         self.last_saved_record_id: int | None = None
         self.current_edit_record_id: int | None = None
@@ -171,10 +171,10 @@ class FilamentDbWindow(QMainWindow):
 
         header.addLayout(title_column, 1)
 
-        version_badge = QLabel(VISIBLE_VERSION)
-        version_badge.setObjectName("versionBadge")
-        version_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(version_badge, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+        self.version_badge = QLabel(VISIBLE_VERSION)
+        self.version_badge.setObjectName("versionBadge")
+        self.version_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(self.version_badge, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
 
         return header
 
@@ -451,6 +451,17 @@ class FilamentDbWindow(QMainWindow):
         self.scan_worker.failed_scan.connect(self.fail_scan)
         self.scan_worker.start()
 
+    def _update_backup_status(self) -> None:
+        backup = self.connection.last_backup_path
+        if backup is not None:
+            self.statusBar().showMessage(f"Library: {self.db_path}  |  Last backup: {backup.name}")
+        else:
+            self.statusBar().showMessage(f"Library: {self.db_path}")
+
+    def _report_save_error(self, title: str, exc: Exception) -> None:
+        self.scan_status.setText(f"{title}: {exc}")
+        QMessageBox.critical(self, title, str(exc))
+
     def finish_scan(
         self,
         td: float,
@@ -462,17 +473,22 @@ class FilamentDbWindow(QMainWindow):
         notes: str,
         available: bool,
     ) -> None:
-        record_id = add_filament(
-            self.connection,
-            brand=brand,
-            filament_type=filament_type,
-            name=name,
-            available=available,
-            color=color,
-            td=td,
-            source="td1",
-            notes=notes,
-        )
+        try:
+            record_id = add_filament(
+                self.connection,
+                brand=brand,
+                filament_type=filament_type,
+                name=name,
+                available=available,
+                color=color,
+                td=td,
+                source="td1",
+                notes=notes,
+            )
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self.scan_button.setEnabled(True)
+            self._report_save_error("Save failed", exc)
+            return
         self.last_saved_record_id = record_id
         self.current_edit_record_id = record_id
         self.td_value.setText(f"{td:.2f}")
@@ -484,6 +500,7 @@ class FilamentDbWindow(QMainWindow):
         self.scan_button.setEnabled(True)
         self.save_color_button.setEnabled(True)
         self.save_changes_button.setEnabled(True)
+        self._update_backup_status()
         self.refresh_all()
 
     def fail_scan(self, error_message: str) -> None:
@@ -519,13 +536,18 @@ class FilamentDbWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid HEX", str(exc))
             return
-        updated = update_filament_color(self.connection, target_id, color)
+        try:
+            updated = update_filament_color(self.connection, target_id, color)
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self._report_save_error("Save failed", exc)
+            return
         if not updated:
             QMessageBox.warning(self, "Update failed", "Could not update the saved filament color.")
             return
         self.hex_input.setText(color)
         self.saved_value.setText(f"Saved as #{target_id} (color updated)")
         self.scan_status.setText(f"Updated filament #{target_id} color to {color}.")
+        self._update_backup_status()
         self.refresh_table()
 
     def _set_swatch_color(self, value: str) -> None:
@@ -555,7 +577,11 @@ class FilamentDbWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        delete_filaments(self.connection, selected_record_ids)
+        try:
+            delete_filaments(self.connection, selected_record_ids)
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self._report_save_error("Delete failed", exc)
+            return
         if self.last_saved_record_id in selected_record_ids:
             self.last_saved_record_id = None
         if self.current_edit_record_id in selected_record_ids:
@@ -565,6 +591,7 @@ class FilamentDbWindow(QMainWindow):
             self.scan_status.setText(f"Deleted filament #{selected_record_ids[0]}.")
         else:
             self.scan_status.setText(f"Deleted {count} filaments.")
+        self._update_backup_status()
         self.refresh_all()
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
@@ -593,12 +620,18 @@ class FilamentDbWindow(QMainWindow):
         if not chosen.isValid():
             return
         color = chosen.name().upper()
-        if not update_filament_color(self.connection, record_id, color):
+        try:
+            updated = update_filament_color(self.connection, record_id, color)
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self._report_save_error("Save failed", exc)
+            return
+        if not updated:
             QMessageBox.warning(self, "Update failed", "Could not update the selected filament color.")
             return
         if self.last_saved_record_id == record_id:
             self.hex_input.setText(color)
         self.scan_status.setText(f"Updated filament #{record_id} color to {color}.")
+        self._update_backup_status()
         self.refresh_table()
 
     def _find_row_by_id(self, record_id: int) -> int | None:
@@ -643,24 +676,31 @@ class FilamentDbWindow(QMainWindow):
             return
         if not is_known_filament_type(filament_type) and not self._warn_unknown_filament_type(filament_type):
             return
-        updated = update_filament(
-            self.connection,
-            record_id=self.current_edit_record_id,
-            brand=brand,
-            filament_type=filament_type,
-            name=name,
-            notes=notes,
-            available=available,
-        )
+        try:
+            updated = update_filament(
+                self.connection,
+                record_id=self.current_edit_record_id,
+                brand=brand,
+                filament_type=filament_type,
+                name=name,
+                notes=notes,
+                available=available,
+            )
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self._report_save_error("Save failed", exc)
+            return
         if not updated:
             QMessageBox.warning(self, "Update failed", "Could not save the filament changes.")
             return
         self.saved_value.setText(f"Saved as #{self.current_edit_record_id} (details updated)")
         self.scan_status.setText(f"Updated filament #{self.current_edit_record_id}.")
+        self._update_backup_status()
         self.refresh_all()
 
-    def _warn_unknown_filament_type(self, filament_type: str) -> bool:
-        """Show a warning when the type doesn't match a known material. Returns True to proceed."""
+    def _build_unknown_filament_type_dialog(
+        self, filament_type: str
+    ) -> tuple[QMessageBox, QPushButton, QPushButton]:
+        """Build the warning dialog shown when a filament type is not a known family."""
         msg = QMessageBox(self)
         msg.setWindowTitle("Unknown filament type")
         msg.setText(
@@ -669,10 +709,15 @@ class FilamentDbWindow(QMainWindow):
         )
         msg.setInformativeText("Save anyway or go back to modify the type?")
         modify_btn = msg.addButton("Modify", QMessageBox.ButtonRole.RejectRole)
-        msg.addButton("Save Anyway", QMessageBox.ButtonRole.AcceptRole)
+        save_anyway_btn = msg.addButton("Save Anyway", QMessageBox.ButtonRole.AcceptRole)
         msg.setDefaultButton(modify_btn)
+        return msg, modify_btn, save_anyway_btn
+
+    def _warn_unknown_filament_type(self, filament_type: str) -> bool:
+        """Show a warning when the type doesn't match a known material. Returns True to proceed."""
+        msg, _modify_btn, save_anyway_btn = self._build_unknown_filament_type_dialog(filament_type)
         msg.exec()
-        return msg.clickedButton() is not modify_btn
+        return msg.clickedButton() is save_anyway_btn
 
     def _clear_form_after_delete(self) -> None:
         self.saved_value.setText("Deleted")
@@ -690,7 +735,11 @@ class FilamentDbWindow(QMainWindow):
             QMessageBox.information(self, "Nothing selected", "Select one or more filament rows first.")
             return
         selected_record_ids = sorted({int(self.table.item(index.row(), 0).text()) for index in selected_rows})
-        updated_count = set_filament_availability(self.connection, selected_record_ids, available=available)
+        try:
+            updated_count = set_filament_availability(self.connection, selected_record_ids, available=available)
+        except (TsvValidationError, ValueError, OSError) as exc:
+            self._report_save_error("Save failed", exc)
+            return
         if updated_count == 0:
             status_text = "available" if available else "unavailable"
             QMessageBox.information(self, "No changes", f"Selected filaments are already marked {status_text}.")
@@ -699,6 +748,7 @@ class FilamentDbWindow(QMainWindow):
             self.available_checkbox.setChecked(available)
         status_label = "available" if available else "unavailable"
         self.scan_status.setText(f"Marked {updated_count} filament(s) as {status_label}.")
+        self._update_backup_status()
         self.refresh_table()
 
     def _apply_style(self) -> None:
@@ -833,7 +883,15 @@ def main() -> int:
     app.setApplicationName("filamentDB")
     app.setApplicationDisplayName("filamentDB")
     app.setOrganizationName("Codex")
-    window = FilamentDbWindow()
+    try:
+        window = FilamentDbWindow()
+    except (TsvValidationError, OSError) as exc:
+        QMessageBox.critical(
+            None,
+            "Could not load filament library",
+            f"{exc}\n\nRecovery backups directory: {backup_dir_for(DEFAULT_DB_PATH)}",
+        )
+        return 1
     window.show()
     return app.exec()
 
