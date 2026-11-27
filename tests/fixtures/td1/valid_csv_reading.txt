@@ -1,0 +1,4 @@
+boot,TD1,fw=1.2.0
+display,Insert Filament,0,0
+display,Measuring...,0,0
+td1,102,98,105,2.70,6A696D

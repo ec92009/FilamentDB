@@ -13,6 +13,7 @@ import filament_db
 import filament_db_gui
 from filament_db import add_filament, connect, list_backups, load_tsv_records
 from scripts.release_smoke import expected_visible_version, read_version_metadata
+from td1_adapter import Td1CaptureAdapter
 
 
 @contextmanager
@@ -290,7 +291,7 @@ def test_start_scan_unknown_material_cancel_and_proceed_without_hardware(
         detect_calls.append("detect")
         return None
 
-    monkeypatch.setattr(filament_db_gui, "detect_td1_device", fake_detect)
+    monkeypatch.setattr("td1_adapter.detect_td1_device", fake_detect)
     monkeypatch.setattr(
         QMessageBox,
         "warning",
@@ -314,9 +315,11 @@ def test_start_scan_unknown_material_cancel_and_proceed_without_hardware(
         proceed_calls = _patch_unknown_type_dialog_exec(monkeypatch, click_button_text="Save Anyway")
         window.start_scan()
         assert len(proceed_calls) == 1
+        _complete_scan(qapp, window)
         assert detect_calls == ["detect"]
-        assert warnings == [("TD1 not found", "No TD1 serial device was found under /dev/cu.usbmodem*.")]
-        assert window.scan_worker is None
+        assert [title for title, _message in warnings] == ["TD1 not found"]
+        assert "/dev/cu.usbmodem*" in warnings[0][1]
+        assert window.scan_button.isEnabled()
 
 
 def test_availability_toggle_and_delete_cancel_vs_confirm(
@@ -350,3 +353,101 @@ def test_availability_toggle_and_delete_cancel_vs_confirm(
         remaining, _ = load_tsv_records(db_path)
         assert all(int(rec["id"]) != id1 for rec in remaining)
         assert ".delete.bak.tsv" in list_backups(db_path)[0].name
+
+
+_TD1_FIXTURES = Path(__file__).parent / "fixtures" / "td1"
+
+
+def _complete_scan(qapp, window):
+    """Wait for the real worker to stop, then deliver its queued GUI completion."""
+    worker = window.scan_worker
+    assert worker is not None and worker.wait(3000)
+    qapp.processEvents()
+    assert window.scan_worker is None
+    assert not window.scan_in_progress
+
+
+def _scan_fixture(monkeypatch, filename):
+    original_capture = Td1CaptureAdapter.capture
+    monkeypatch.setattr(
+        Td1CaptureAdapter, "capture",
+        lambda adapter, timeout: original_capture(adapter, _TD1_FIXTURES / filename, timeout),
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_title"),
+    [
+        ("unreadable_status_only.txt", "Unreadable TD1 output"),
+        ("invalid_hex_color.txt", "Invalid TD1 measurement"),
+    ],
+)
+def test_scan_errors_keep_the_current_record_and_restore_controls(qapp, tmp_path, monkeypatch, filename, expected_title):
+    db_path = tmp_path / "library.tsv"
+    first_id, *_ = _seed_isolated_tsv(db_path)
+    original = db_path.read_bytes()
+    warnings = []
+    _scan_fixture(monkeypatch, filename)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, title, text: warnings.append((title, text)))
+
+    with _open_window(qapp, db_path) as window:
+        window.load_filament_into_form(first_id)
+        last_saved = window.saved_value.text()
+        window.start_scan()
+        assert not window.scan_button.isEnabled()
+        assert not window.save_changes_button.isEnabled()
+        assert not window.delete_button.isEnabled()
+        assert window.search_edit.isEnabled()
+        assert not window.close()
+        window.start_scan()  # Direct calls are guarded, even with the button disabled.
+        window.save_changes()
+        window.set_selected_availability(False)
+        _complete_scan(qapp, window)
+
+        assert [title for title, _text in warnings] == [expected_title]
+        assert expected_title in window.scan_status.text()
+        assert window.saved_value.text() == last_saved
+        assert window.current_edit_record_id == first_id
+        assert window.scan_button.isEnabled()
+        assert window.save_changes_button.isEnabled()
+        assert window.save_color_button.isEnabled()
+        assert db_path.read_bytes() == original
+
+
+def test_scan_duplicate_can_be_declined_or_saved_after_explicit_confirmation(qapp, tmp_path, monkeypatch):
+    db_path = tmp_path / "library.tsv"
+    _scan_fixture(monkeypatch, "valid_csv_reading.txt")
+    answers = iter([QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes])
+    prompts = []
+
+    def confirm(window, title, text, _buttons, default):
+        assert not window.scan_button.isEnabled()
+        assert default == QMessageBox.StandardButton.No
+        prompts.append((title, text))
+        return next(answers)
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    with _open_window(qapp, db_path) as window:
+        window.brand_combo.setCurrentText("Test Maker")
+        window.type_combo.setCurrentText("PLA")
+        window.name_combo.setCurrentText("First Spool")
+        window.start_scan()
+        _complete_scan(qapp, window)
+        assert window.saved_value.text() == "Saved as #1"
+        original = db_path.read_bytes()
+
+        window.name_combo.setCurrentText("Second Spool")
+        window.start_scan()
+        _complete_scan(qapp, window)
+        assert window.saved_value.text() == "Saved as #1"
+        assert window.scan_status.text().startswith("Duplicate TD1 measurement")
+        assert db_path.read_bytes() == original
+
+        window.start_scan()
+        _complete_scan(qapp, window)
+        assert window.saved_value.text() == "Saved as #2"
+        records, _ = load_tsv_records(db_path)
+        assert [row["name"] for row in records] == ["First Spool", "Second Spool"]
+        assert all(row["td"] == 2.7 and row["color"] == "#6A696D" for row in records)
+        assert all(title == "Duplicate TD1 measurement" and "#1" in text for title, text in prompts)
+        assert len(prompts) == 2

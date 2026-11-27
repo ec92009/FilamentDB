@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -33,43 +33,42 @@ from filament_db import (
     KNOWN_FILAMENT_TYPES,
     RUNTIME_PROJECT_DIR,
     TsvValidationError,
-    add_filament,
+    Td1ScanDetails,
     backup_dir_for,
     connect,
     delete_filaments,
-    detect_td1_device,
     ensure_hex_color,
     fetch_filament,
     fetch_distinct_values,
     is_known_filament_type,
     list_filaments,
-    read_td1_scan,
+    save_td1_scan,
     set_filament_availability,
     update_filament,
     update_filament_color,
 )
 
-VISIBLE_VERSION = "v43.1"
+from td1_adapter import Td1CaptureAdapter, Td1CaptureError, Td1CaptureResult, Td1Status
+
+VISIBLE_VERSION = "v331.0"
 DEFAULT_TABLE_VISIBLE_ROWS = 10
 DEFAULT_TABLE_ROW_HEIGHT = 26
 
 
 class ScanWorker(QThread):
-    finished_scan = Signal(float, str, str)
-    failed_scan = Signal(str)
+    """Capture independently of the GUI thread and hand back a structured outcome."""
 
-    def __init__(self, device_path: Path, timeout: float) -> None:
+    def __init__(self, details: Td1ScanDetails) -> None:
         super().__init__()
-        self.device_path = device_path
-        self.timeout = timeout
+        self.details = details
+        self.result: Td1CaptureResult | None = None
+        self.error: Exception | None = None
 
     def run(self) -> None:
         try:
-            td, color = read_td1_scan(self.device_path, self.timeout)
-        except Exception as exc:  # pragma: no cover - UI error path
-            self.failed_scan.emit(str(exc))
-            return
-        self.finished_scan.emit(td, color, str(self.device_path))
+            self.result = Td1CaptureAdapter().capture(timeout=20.0)
+        except Exception as exc:
+            self.error = exc
 
 
 class NumericTableWidgetItem(QTableWidgetItem):
@@ -122,6 +121,7 @@ class FilamentDbWindow(QMainWindow):
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         self.connection = connect(self.db_path)
         self.scan_worker: ScanWorker | None = None
+        self.scan_in_progress = False
         self.last_saved_record_id: int | None = None
         self.current_edit_record_id: int | None = None
         self.table_filter_text: str = ""
@@ -421,6 +421,8 @@ class FilamentDbWindow(QMainWindow):
         self.refresh_table()
 
     def start_scan(self) -> None:
+        if self.scan_in_progress:
+            return
         brand = self.brand_combo.currentText().strip()
         filament_type = self.type_combo.currentText().strip()
         name = self.name_combo.currentText().strip()
@@ -429,27 +431,37 @@ class FilamentDbWindow(QMainWindow):
         if not brand or not filament_type or not name:
             QMessageBox.warning(self, "Missing details", "Please fill in brand, type, and name before scanning.")
             return
-        if not is_known_filament_type(filament_type) and not self._warn_unknown_filament_type(filament_type):
-            return
+        self._set_scan_in_progress(True)
+        self.scan_status.setText("Starting TD1 scan…")
+        try:
+            if not is_known_filament_type(filament_type) and not self._warn_unknown_filament_type(filament_type):
+                self.scan_status.setText("Scan cancelled. Edit the filament type or start a new scan.")
+                return
 
-        device_path = detect_td1_device()
-        if device_path is None:
-            QMessageBox.warning(self, "TD1 not found", "No TD1 serial device was found under /dev/cu.usbmodem*.")
-            return
+            details = Td1ScanDetails(brand, filament_type, name, notes, available)
+            worker = ScanWorker(details)
+            worker.finished.connect(self.finish_scan)
+            self.scan_worker = worker
+            self.scan_status.setText("Waiting for a TD1 reading…")
+            worker.start()
+        except Exception as exc:
+            self.scan_worker = None
+            self._report_save_error("Could not start TD1 scan", exc)
+        finally:
+            if self.scan_worker is None:
+                self._set_scan_in_progress(False)
 
-        self.scan_button.setEnabled(False)
-        self.save_changes_button.setEnabled(False)
-        self.scan_status.setText("Listening for TD1 scan data...")
-        self.device_value.setText(str(device_path))
-        self.saved_value.setText("—")
-        self.save_color_button.setEnabled(False)
-
-        self.scan_worker = ScanWorker(device_path, timeout=20.0)
-        self.scan_worker.finished_scan.connect(
-            lambda td, color, device: self.finish_scan(td, color, device, brand, filament_type, name, notes, available)
-        )
-        self.scan_worker.failed_scan.connect(self.fail_scan)
-        self.scan_worker.start()
+    def _set_scan_in_progress(self, active: bool) -> None:
+        """Lock scan and conflicting edit controls until capture and save finish."""
+        self.scan_in_progress = active
+        for control in (
+            self.scan_button, self.brand_combo, self.type_combo, self.name_combo, self.notes_input,
+            self.available_checkbox, self.hex_input, self.color_swatch, self.table,
+            self.delete_button, self.mark_available_button, self.mark_unavailable_button,
+        ):
+            control.setEnabled(not active)
+        self.save_changes_button.setEnabled(not active and self.current_edit_record_id is not None)
+        self.on_hex_changed(self.hex_input.text())
 
     def _update_backup_status(self) -> None:
         backup = self.connection.last_backup_path
@@ -462,58 +474,64 @@ class FilamentDbWindow(QMainWindow):
         self.scan_status.setText(f"{title}: {exc}")
         QMessageBox.critical(self, title, str(exc))
 
-    def finish_scan(
-        self,
-        td: float,
-        color: str,
-        device_path: str,
-        brand: str,
-        filament_type: str,
-        name: str,
-        notes: str,
-        available: bool,
-    ) -> None:
+    @Slot()
+    def finish_scan(self) -> None:
+        """Handle capture and any duplicate confirmation on the GUI thread."""
+        worker = self.scan_worker
+        assert worker is not None
         try:
-            record_id = add_filament(
-                self.connection,
-                brand=brand,
-                filament_type=filament_type,
-                name=name,
-                available=available,
-                color=color,
-                td=td,
-                source="td1",
-                notes=notes,
-            )
-        except (TsvValidationError, ValueError, OSError) as exc:
-            self.scan_button.setEnabled(True)
-            self._report_save_error("Save failed", exc)
-            return
-        self.last_saved_record_id = record_id
-        self.current_edit_record_id = record_id
-        self.td_value.setText(f"{td:.2f}")
-        self.hex_input.setText(color)
-        self._set_swatch_color(color)
-        self.device_value.setText(device_path)
-        self.saved_value.setText(f"Saved as #{record_id}")
-        self.scan_status.setText(f"Saved {brand} {filament_type} {name} with TD {td:.2f} and HEX {color}.")
-        self.scan_button.setEnabled(True)
-        self.save_color_button.setEnabled(True)
-        self.save_changes_button.setEnabled(True)
-        self._update_backup_status()
-        self.refresh_all()
+            if worker.error is not None:
+                raise worker.error
+            capture = worker.result
+            assert capture is not None
+            details = worker.details
+            try:
+                store, record_id = save_td1_scan(self.db_path, capture, details)
+            except Td1CaptureError as exc:
+                if exc.status is not Td1Status.DUPLICATE_MEASUREMENT:
+                    raise
+                self.scan_status.setText(f"{exc.title}. {exc}")
+                answer = QMessageBox.question(
+                    self, exc.title, f"{exc}\n\nSave this reading as a new entry?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    self.scan_status.setText(f"{exc.title}. Scan again after swapping or re-seating the filament.")
+                    return
+                store, record_id = save_td1_scan(self.db_path, capture, details, allow_duplicate=True)
 
-    def fail_scan(self, error_message: str) -> None:
-        self.scan_button.setEnabled(True)
-        self.scan_status.setText(f"Scan failed: {error_message}")
-        QMessageBox.warning(self, "Scan failed", error_message)
+            self.connection = store
+            measurement = capture.measurement
+            self.last_saved_record_id = self.current_edit_record_id = record_id
+            self.td_value.setText(f"{measurement.td:.2f}")
+            self.hex_input.setText(measurement.color)
+            self.device_value.setText(str(capture.device))
+            self.saved_value.setText(f"Saved as #{record_id}")
+            self.scan_status.setText(
+                f"Saved {details.brand} {details.filament_type} {details.name} "
+                f"with TD {measurement.td:.2f} and HEX {measurement.color}."
+            )
+            self._update_backup_status()
+            self.refresh_all()
+        except Td1CaptureError as exc:
+            self.scan_status.setText(f"{exc.title}. {' '.join(exc.user_message.splitlines())}")
+            QMessageBox.warning(self, exc.title, exc.user_message)
+        except Exception as exc:
+            self._report_save_error("TD1 scan or save failed", exc)
+        finally:
+            self.scan_worker = None
+            worker.deleteLater()
+            self._set_scan_in_progress(False)
 
     def on_hex_changed(self, text: str) -> None:
         self._set_swatch_color(text)
         target_id = self.current_edit_record_id or self.last_saved_record_id
-        self.save_color_button.setEnabled(target_id is not None and bool(text.strip()))
+        self.save_color_button.setEnabled(not self.scan_in_progress and target_id is not None and bool(text.strip()))
 
     def pick_color(self) -> None:
+        if self.scan_in_progress:
+            return
         current = QColor(self.hex_input.text().strip())
         if not current.isValid():
             current = QColor("#CCCCCC")
@@ -527,6 +545,8 @@ class FilamentDbWindow(QMainWindow):
             self.hex_input.setText(chosen.name().upper())
 
     def save_manual_color(self) -> None:
+        if self.scan_in_progress:
+            return
         target_id = self.current_edit_record_id or self.last_saved_record_id
         if target_id is None:
             QMessageBox.warning(self, "No filament selected", "Scan a filament or load one from the table first.")
@@ -554,6 +574,8 @@ class FilamentDbWindow(QMainWindow):
         self.color_swatch.set_color(value)
 
     def delete_selected_row(self) -> None:
+        if self.scan_in_progress:
+            return
         selected_rows = self.table.selectionModel().selectedRows()
         if not selected_rows:
             QMessageBox.information(self, "Nothing selected", "Select a filament row first.")
@@ -597,6 +619,8 @@ class FilamentDbWindow(QMainWindow):
         self.table.setCurrentCell(-1, -1)
 
     def on_table_cell_double_clicked(self, row: int, column: int) -> None:
+        if self.scan_in_progress:
+            return
         record_id = int(self.table.item(row, 0).text())
         if column == self.COLOR_SWATCH_COLUMN:
             self.edit_table_color(record_id)
@@ -604,6 +628,8 @@ class FilamentDbWindow(QMainWindow):
         self.load_filament_into_form(record_id)
 
     def edit_table_color(self, record_id: int) -> None:
+        if self.scan_in_progress:
+            return
         row = self._find_row_by_id(record_id)
         if row is None:
             return
@@ -642,6 +668,8 @@ class FilamentDbWindow(QMainWindow):
         return None
 
     def load_filament_into_form(self, record_id: int) -> None:
+        if self.scan_in_progress:
+            return
         row = fetch_filament(self.connection, record_id)
         if row is None:
             QMessageBox.warning(self, "Not found", f"Could not load filament #{record_id}.")
@@ -663,6 +691,8 @@ class FilamentDbWindow(QMainWindow):
         self.refresh_table()
 
     def save_changes(self) -> None:
+        if self.scan_in_progress:
+            return
         if self.current_edit_record_id is None:
             QMessageBox.information(self, "Nothing loaded", "Double-click a filament row first to edit it.")
             return
@@ -730,6 +760,8 @@ class FilamentDbWindow(QMainWindow):
         self.save_changes_button.setEnabled(False)
 
     def set_selected_availability(self, available: bool) -> None:
+        if self.scan_in_progress:
+            return
         selected_rows = self.table.selectionModel().selectedRows()
         if not selected_rows:
             QMessageBox.information(self, "Nothing selected", "Select one or more filament rows first.")
@@ -870,10 +902,11 @@ class FilamentDbWindow(QMainWindow):
             """
         )
 
-    def closeEvent(self, event) -> None:  # pragma: no cover - Qt close path
-        if self.scan_worker is not None and self.scan_worker.isRunning():
-            self.scan_worker.requestInterruption()
-            self.scan_worker.wait(500)
+    def closeEvent(self, event) -> None:
+        if self.scan_in_progress:
+            self.statusBar().showMessage("Wait for the TD1 scan to finish before closing.")
+            event.ignore()
+            return
         self.connection.close()
         super().closeEvent(event)
 

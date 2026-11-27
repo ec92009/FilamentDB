@@ -15,6 +15,8 @@ Working preferences for `~/Dev/FilamentDB`.
   - explain what FilamentDB is, what it does, and where it is going
   - avoid assuming the reader already knows the project history or internal shorthand
 
+- Replay TD1 fixtures and use temporary TSV paths when testing capture without hardware. For a staged app candidate, build in an isolated worktree so the installed launcher continues to use its current checkout.
+
 ## End-of-Cycle Checklist
 
 Run these steps **in order** at the end of every development cycle:

@@ -63,7 +63,9 @@ That user needs to:
 - Support CLI commands to validate the active TSV (`validate`), list timestamped recovery backups (`backups`), and safely restore a validated backup (`restore` / `restore --latest`) while preserving a `pre-restore` snapshot of the replaced file.
 - Support create, list, search, show, delete, availability toggles, and CSV export operations from the CLI.
 - Support seeding a small starter sample set.
-- Support TD1 scan capture from macOS serial output.
+- Support TD1 scan capture from macOS serial output, accepting paired display fields or a CSV reading with a finite TD from 0 to 100 and a six-digit RGB hex color.
+- Give the CLI and GUI distinct recovery messages for a missing device, unreadable output, or an invalid reading. If TD to two decimal places and HEX match an existing row, require explicit confirmation before saving another entry.
+- Replay serial-output fixtures in automated tests and cover failures and duplicate confirmation against isolated TSV files without a connected TD1.
 - Support browsing, sorting, searching, editing, availability changes, and deleting rows in the GUI, surfacing validation or write errors clearly without leaving unsaved state out of sync with disk.
 - Support manual color correction through typed hex input and swatch-driven editing.
 - Show a visible build version badge in the desktop app so the running local build is easy to identify.
@@ -82,7 +84,7 @@ That user needs to:
 
 ## Near-Term Roadmap
 
-- duplicate detection and safer merge workflows
+- duplicate detection beyond TD1 scans and safer merge workflows
 - importers for existing personal or vendor datasets
 - clearer provenance labels for scanned, derived, imported, and manually corrected values
 - continued polish for the desktop editing flow
