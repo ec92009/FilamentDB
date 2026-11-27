@@ -1,0 +1,3 @@
+boot,TD1,fw=1.2.0
+display,Insert Filament,0,0
+display,Waiting...,0,0

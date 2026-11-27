@@ -595,9 +595,21 @@ def test_gui_finish_scan_handles_write_failure_safely(tmp_path: Path, monkeypatc
 
     app = QApplication.instance() or QApplication([])
     db_path = tmp_path / "gui_filaments.tsv"
+    fixture_dir = Path(__file__).parent / "fixtures" / "td1"
+    captures = iter([fixture_dir / "valid_csv_reading.txt", fixture_dir / "valid_display_reading.txt"])
+    monkeypatch.setattr("td1_adapter.detect_td1_device", lambda: next(captures))
     window = filament_db_gui.FilamentDbWindow(db_path=db_path)
+
+    def scan(name: str) -> None:
+        window.brand_combo.setCurrentText("SUNLU")
+        window.type_combo.setCurrentText("PLA")
+        window.name_combo.setCurrentText(name)
+        window.start_scan()
+        assert window.scan_worker is not None and window.scan_worker.wait(3000)
+        app.processEvents()
+
     try:
-        window.finish_scan(2.5, "#112233", "/dev/mock", "SUNLU", "PLA", "Blue", "", True)
+        scan("Coffee")
         assert len(window.connection.records) == 1
         before_bytes = db_path.read_bytes()
 
@@ -612,8 +624,7 @@ def test_gui_finish_scan_handles_write_failure_safely(tmp_path: Path, monkeypatc
             raise OSError("disk read-only")
 
         monkeypatch.setattr(tsv_safety.os, "replace", fail_replace)
-        window.scan_button.setEnabled(False)
-        window.finish_scan(3.0, "#445566", "/dev/mock", "SUNLU", "PLA", "Red", "", True)
+        scan("Red")
 
         assert window.scan_button.isEnabled() is True
         assert len(critical_calls) == 1

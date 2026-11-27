@@ -37,7 +37,7 @@ Near-term direction:
 - visible top-right build badge in the desktop GUI
 - denser default table layout with roughly ten visible rows
 - optional starter sample rows
-- direct TD1 capture from macOS serial output
+- direct TD1 capture from macOS serial output with validation and duplicate prompts
 - filament type sanity check (warns on unrecognized material families; user can modify or bypass)
 
 ## Data Model
@@ -208,6 +208,17 @@ uv run python filament_db.py scan \
   --device /dev/cu.usbmodem21101
 ```
 
+### TD1 Troubleshooting
+
+| Scan result | What to do |
+| --- | --- |
+| **TD1 not found** | Connect or reconnect the device with a USB data cable. If several serial devices are connected, pass the TD1 path with `--device`. |
+| **Unreadable TD1 output** | Check the cable and port, close other apps using the TD1, then insert the filament and retry. This also covers a timeout before the device sends a measurement. |
+| **Invalid TD1 measurement** | Re-seat the filament and check calibration. A capture needs both a finite TD from 0 to 100 and a six-digit RGB hex color. |
+| **Duplicate TD1 measurement** | The captured color and TD, compared to two decimal places, match a library record. Swap or re-seat the filament to rescan, or confirm the added row in the desktop prompt. In the CLI, run a new scan with `--allow-duplicate` to save a matching reading intentionally. |
+
+A declined duplicate or failed capture leaves the library untouched.
+
 ## GUI Workflow
 
 The desktop GUI wraps the same library and scan workflow:
@@ -218,7 +229,7 @@ The desktop GUI wraps the same library and scan workflow:
 - set `Status` as available or out of stock
 - confirm the running build from the version badge in the top-right corner
 - press `Scan from TD1` while the filament is in the TD1
-- save the measured `TD` and `HEX` directly into the local library
+- use the saved `TD` and `HEX` after the scan finishes, confirming a new entry if the reading matches an existing record
 - review the swatch next to the saved `HEX`
 - correct the color by typing a new hex value or double-clicking the swatch
 - browse the full table with row swatches, sorting, search, and a denser default row height
@@ -234,13 +245,15 @@ On macOS, the table follows native natural scrolling behavior instead of a custo
 
 FilamentDB includes automated tests and a deterministic release smoke check that run completely offline against isolated temporary files—they never modify your active `data/filaments.tsv` library, touch macOS app bundles or the Dock, or require a connected TD1 device.
 
-Run the full automated test suite (TSV write-safety, offscreen PySide6 GUI smoke tests, and release-smoke tests):
+Run the full automated test suite (TSV write safety, TD1 serial replay, offscreen PySide6 GUI, and release smoke):
 
 ```bash
 uv run pytest -v
 ```
 
-Run only the non-interactive offscreen GUI smoke tests (window startup, table loading, edit/save persistence, version badge visibility and alignment, and unknown filament-type warning cancel/save paths):
+Replay the serial fixtures without hardware with `uv run pytest -q tests/test_td1_adapter.py`. The scan command also accepts a serial output file via `--device`. Use a separate `--db` path for replay so that successful scans land in a temporary library.
+
+Run only the non-interactive offscreen GUI tests for startup, editing, and TD1 scan outcomes:
 
 ```bash
 QT_QPA_PLATFORM=offscreen uv run pytest -v tests/test_gui_smoke.py

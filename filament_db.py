@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import argparse
 import csv
-import glob
 import os
-import select
 import sqlite3
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, TextIO
 
+from td1_adapter import (
+    DEFAULT_TIMEOUT_SECONDS,
+    Td1CaptureAdapter,
+    Td1CaptureError,
+    Td1CaptureResult,
+    Td1Status,
+    detect_td1_device as detect_td1_device,
+    read_td1_scan as read_td1_scan,
+)
 from tsv_safety import (
     BACKUP_SUFFIX,
     DEFAULT_BACKUP_DIR_NAME,
@@ -267,13 +273,16 @@ def parse_args() -> argparse.Namespace:
     scan_parser.add_argument(
         "--device",
         default=None,
-        help="Serial device path for the TD1. If omitted, the script auto-detects /dev/cu.usbmodem*.",
+        help="TD1 serial port or recorded output file. Default: auto-detect /dev/cu.usbmodem*.",
     )
     scan_parser.add_argument(
         "--timeout",
         type=float,
-        default=15.0,
-        help="Maximum seconds to wait for a reading from the TD1. Default: 15.",
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Maximum seconds to wait for a TD1 reading. Default: {DEFAULT_TIMEOUT_SECONDS:g}.",
+    )
+    scan_parser.add_argument(
+        "--allow-duplicate", action="store_true", help="Save even if a row already has the same TD and HEX."
     )
 
     return parser.parse_args()
@@ -331,8 +340,11 @@ def connect(
     *,
     backup_dir: Optional[Path] = None,
     max_backups: int = DEFAULT_MAX_BACKUPS,
+    persist: bool = True,
 ) -> FilamentStore:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    """Load the library, optionally deferring initialization and migrations."""
+    if persist:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
     current_header: Optional[list[str]] = None
     if db_path.exists():
@@ -354,10 +366,11 @@ def connect(
         backup_dir=backup_dir,
         max_backups=max_backups,
     )
-    if migrated_from_legacy:
-        store.save(reason="legacy-import", create_backup=db_path.exists())
-    else:
-        migrate_schema(store, current_header=current_header)
+    if persist:
+        if migrated_from_legacy:
+            store.save(reason="legacy-import", create_backup=db_path.exists())
+        else:
+            migrate_schema(store, current_header=current_header)
     return store
 
 
@@ -369,61 +382,6 @@ def migrate_schema(store: FilamentStore, *, current_header: Optional[list[str]] 
         _, current_header = load_tsv_records(store.path)
     if current_header != FIELDNAMES:
         store.save(reason="migration", create_backup=True)
-
-
-def detect_td1_device() -> Optional[Path]:
-    candidates = sorted(glob.glob("/dev/cu.usbmodem*"))
-    return Path(candidates[0]) if candidates else None
-
-
-def read_td1_scan(device_path: Path, timeout: float) -> tuple[float, str]:
-    fd = os.open(str(device_path), os.O_RDONLY | os.O_NONBLOCK)
-    start = time.time()
-    pending = ""
-    latest_td: Optional[float] = None
-    latest_hex: Optional[str] = None
-    try:
-        while time.time() - start < timeout:
-            readable, _, _ = select.select([fd], [], [], 0.5)
-            if fd not in readable:
-                continue
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                continue
-            pending += chunk.decode("utf-8", "replace")
-            while "\n" in pending:
-                line, pending = pending.split("\n", 1)
-                line = line.strip()
-                if not line:
-                    continue
-                parts = [part.strip() for part in line.split(",")]
-                if len(parts) >= 6 and parts[-2] and parts[-1]:
-                    try:
-                        maybe_td = float(parts[-2])
-                    except ValueError:
-                        maybe_td = None
-                    maybe_hex = parts[-1].upper()
-                    if maybe_td is not None and len(maybe_hex) == 6 and all(ch in "0123456789ABCDEF" for ch in maybe_hex):
-                        latest_td = maybe_td
-                        latest_hex = maybe_hex
-                        return latest_td, f"#{latest_hex}"
-                if line.startswith("display,"):
-                    display_parts = [part.strip() for part in line.split(",")]
-                    if len(display_parts) >= 4:
-                        maybe_value = display_parts[1]
-                        try:
-                            latest_td = float(maybe_value)
-                        except ValueError:
-                            if len(maybe_value) == 6 and all(ch in "0123456789ABCDEFabcdef" for ch in maybe_value):
-                                latest_hex = maybe_value.upper()
-                    if latest_td is not None and latest_hex is not None:
-                        return latest_td, f"#{latest_hex}"
-    finally:
-        os.close(fd)
-    raise TimeoutError(f"No TD1 reading arrived on {device_path} within {timeout:.1f}s")
 
 
 def next_record_id(store: FilamentStore) -> int:
@@ -462,6 +420,70 @@ def add_filament(
     )
     store.save(records=candidate_records, reason="add")
     return record_id
+
+
+@dataclass(frozen=True)
+class Td1ScanDetails:
+    """Library metadata entered by the user before starting a TD1 capture."""
+
+    brand: str
+    filament_type: str
+    name: str
+    notes: str
+    available: bool
+    source: str = "td1"
+
+
+def save_td1_scan(
+    db_path: Path,
+    capture: Td1CaptureResult,
+    details: Td1ScanDetails,
+    *,
+    allow_duplicate: bool = False,
+) -> tuple[FilamentStore, int]:
+    """Reload, check, and save against current disk state, serializing TD1 scan saves."""
+    import fcntl
+
+    measurement = capture.measurement
+    db_path = db_path.expanduser().resolve()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # Lock the directory, whose inode stays stable across atomic TSV replacements.
+    directory_fd = os.open(db_path.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        store = connect(db_path, persist=False)
+        if not allow_duplicate:
+            td = format_td(measurement.td)
+            measured_td = round(measurement.td, 2)
+            matches = [
+                row["id"]
+                for row in store.records
+                if row["color"] == measurement.color
+                and row["td"] is not None
+                and round(float(row["td"]), 2) == measured_td
+            ]
+            if matches:
+                ids = ", ".join(f"#{record_id}" for record_id in matches[:3])
+                more = f" and {len(matches) - 3} more" if len(matches) > 3 else ""
+                raise Td1CaptureError(
+                    Td1Status.DUPLICATE_MEASUREMENT,
+                    f"TD {td} and HEX {measurement.color} already match {ids}{more} in the library.",
+                    device=capture.device,
+                )
+        record_id = add_filament(
+            store,
+            brand=details.brand,
+            filament_type=details.filament_type,
+            name=details.name,
+            available=details.available,
+            color=measurement.color,
+            td=measurement.td,
+            source=details.source,
+            notes=details.notes,
+        )
+        return store, record_id
+    finally:
+        os.close(directory_fd)
 
 
 def seed_samples(store: FilamentStore, replace: bool) -> int:
@@ -715,6 +737,16 @@ def main() -> int:
                 print(f"Previous file saved to {pre_restore_backup}")
             return 0
 
+        if args.command == "scan":
+            device = Path(args.device) if args.device else None
+            details = Td1ScanDetails(args.brand, args.type, args.name, args.notes, not args.unavailable, args.source)
+            print("Listening for TD1 scan data...", flush=True)
+            capture = Td1CaptureAdapter().capture(device, args.timeout)
+            _, record_id = save_td1_scan(db_path, capture, details, allow_duplicate=args.allow_duplicate)
+            measurement = capture.measurement
+            print(f"Captured TD {measurement.td:.2f} and HEX {measurement.color}; added filament #{record_id} to {db_path}")
+            return 0
+
         store = connect(db_path)
 
         if args.command == "init":
@@ -787,30 +819,14 @@ def main() -> int:
             print(f"Exported {row_count} filaments to {path}")
             return 0
 
-        if args.command == "scan":
-            device_path = Path(args.device).expanduser().resolve() if args.device else detect_td1_device()
-            if device_path is None:
-                print("No TD1 serial device found under /dev/cu.usbmodem*", file=sys.stderr)
-                return 1
-            print(f"Listening for TD1 scan on {device_path}...")
-            td, color = read_td1_scan(device_path, args.timeout)
-            record_id = add_filament(
-                store,
-                brand=args.brand,
-                filament_type=args.type,
-                name=args.name,
-                available=not args.unavailable,
-                color=color,
-                td=td,
-                source=args.source,
-                notes=args.notes,
-            )
-            print(f"Captured TD {td:.2f} and HEX {color}; added filament #{record_id} to {db_path}")
-            return 0
-
         print(f"Unknown command: {args.command}", file=sys.stderr)
         return 1
-    except (TsvValidationError, ValueError, FileNotFoundError, OSError) as exc:
+    except Td1CaptureError as exc:
+        print(f"TD1 error [{exc.status.value}]: {exc.user_message}", file=sys.stderr)
+        if exc.status is Td1Status.DUPLICATE_MEASUREMENT:
+            print("Use --allow-duplicate with a new scan to save a matching reading intentionally.", file=sys.stderr)
+        return 1
+    except (TsvValidationError, ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
