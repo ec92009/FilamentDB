@@ -56,11 +56,15 @@ That user needs to:
 
 ## Current Functional Requirements
 
-- Store filament rows in `data/filaments.tsv`.
-- Support create, list, search, show, delete, and export operations from the CLI.
+- Store filament rows in `data/filaments.tsv` (or a caller-specified `--db` TSV path).
+- Persist all TSV writes atomically (same-directory temporary file, flush + `fsync`, and `os.replace`) and clean up temporary files on failure so partial or truncated libraries are never left behind.
+- Automatically create timestamped recovery backups in a sibling `backups/` folder (`data/backups/` for the default library, gitignored) before overwriting an existing TSV during saves, edits, deletes, bulk edits, sample resets, migrations, or legacy imports, with bounded retention (20 most recent backups by default).
+- Validate TSV headers and rows strictly on load and before every write, reporting exact row numbers and field names for malformed data without silently dropping rows or overwriting a valid library.
+- Support CLI commands to validate the active TSV (`validate`), list timestamped recovery backups (`backups`), and safely restore a validated backup (`restore` / `restore --latest`) while preserving a `pre-restore` snapshot of the replaced file.
+- Support create, list, search, show, delete, availability toggles, and CSV export operations from the CLI.
 - Support seeding a small starter sample set.
 - Support TD1 scan capture from macOS serial output.
-- Support browsing, sorting, searching, editing, and deleting rows in the GUI.
+- Support browsing, sorting, searching, editing, availability changes, and deleting rows in the GUI, surfacing validation or write errors clearly without leaving unsaved state out of sync with disk.
 - Support manual color correction through typed hex input and swatch-driven editing.
 - Show a visible build version badge in the desktop app so the running local build is easy to identify.
 - Default the desktop table view to a denser layout that shows about ten rows before scrolling.

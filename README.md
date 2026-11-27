@@ -9,6 +9,8 @@ It stores filament entries in a Git-friendly TSV file, provides a command-line i
 - keeps a local catalog of filaments with brand, filament type, color name, hex color, and TD value
 - tracks filament availability so out-of-stock spools can be marked unavailable instead of deleted
 - stores data in `data/filaments.tsv` so the library stays portable and easy to sync
+- writes TSV updates atomically and creates timestamped recovery backups before overwriting existing data
+- validates TSV headers and rows with exact row numbers and field names so malformed edits are never silently dropped
 - supports direct TD1 capture from macOS serial devices
 - lets you review and edit records from either the CLI or the GUI
 - exports the library to CSV for use in other tools and workflows
@@ -29,8 +31,8 @@ Near-term direction:
 
 ## Current Scope
 
-- local TSV library
-- command-line CRUD workflow
+- local TSV library with atomic saves, strict row/field validation, and automatic timestamped recovery backups
+- command-line CRUD, validation, backup listing, and restore workflow
 - desktop GUI for browsing and editing records
 - visible top-right build badge in the desktop GUI
 - denser default table layout with roughly ten visible rows
@@ -65,9 +67,48 @@ cd /path/to/FilamentDB
 uv run python filament_db.py init
 ```
 
-The active library lives in `data/filaments.tsv` inside this repo. If an older `data/filaments.db` exists in the same checkout, FilamentDB will import it automatically the first time the TSV is empty.
+The active library lives in `data/filaments.tsv` inside this repo (or the path you pass with `--db`). If an older `data/filaments.db` exists in the same checkout, FilamentDB will import it automatically the first time the TSV is empty.
 
 After you confirm the TSV contains the expected rows, archive or delete any leftover `filaments.db` files so the TSV becomes the only active source of truth.
+
+## Storage Safety and Recovery
+
+FilamentDB treats the TSV file as your source of truth and protects it against partial writes, malformed manual edits, and accidental overwrites:
+
+- **Active TSV location**: `data/filaments.tsv` by default (or the custom file path passed via `--db`).
+- **Atomic writes**: Every save writes to a temporary file in the same directory, flushes and `fsync`s it to disk, and swaps it into place with `os.replace`. If anything fails mid-write, the temporary file is removed and the previous `filaments.tsv` stays intact.
+- **Automatic timestamped backups**: Before overwriting an existing TSV (on saves, edits, deletes, bulk availability changes, sample replacement, schema migration, or legacy SQLite import), FilamentDB saves an exact copy of the previous file in a sibling `backups/` folder — `data/backups/` for the default library, which is gitignored so recovery files do not clutter Git history.
+- **Backup naming and retention**: Backups use the sortable UTC format `<stem>.<YYYYMMDDTHHMMSSffffffZ>.<reason>.bak.tsv` (for example, `filaments.20261127T101500123456Z.bulk-delete.bak.tsv`). FilamentDB keeps the 20 most recent backups per library and automatically prunes older ones.
+- **Strict validation**: On load and before every save, FilamentDB validates the header and every row (`id`, `brand`, `filament_type`, `name`, `available`, `color`, `td`, column counts, and duplicate IDs). If anything is malformed, FilamentDB reports the exact row numbers and field names without silently dropping rows or overwriting a valid file.
+
+### Checking and Recovering the Library
+
+Validate the TSV file without modifying it:
+
+```bash
+uv run python filament_db.py validate
+```
+
+List available timestamped recovery backups (newest first):
+
+```bash
+uv run python filament_db.py backups
+```
+
+Restore the most recent backup (or a specific backup filename/path):
+
+```bash
+uv run python filament_db.py restore --latest
+uv run python filament_db.py restore filaments.20261127T101500123456Z.delete.bak.tsv
+```
+
+`restore` validates the chosen backup first, saves a `pre-restore` snapshot of the current file in `data/backups/`, and atomically replaces the active TSV. Both `backups` and `restore` continue to work even if the active `data/filaments.tsv` currently fails validation. You can also recover manually at any time by copying a `.bak.tsv` file from `data/backups/` over `data/filaments.tsv`.
+
+Run the automated test suite:
+
+```bash
+uv run pytest
+```
 
 Launch the desktop GUI:
 
